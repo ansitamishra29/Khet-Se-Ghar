@@ -26,6 +26,5 @@ def get_db_connection():
             return connection
 
     except Error as e:
-        print("Database Connection Failed:", e)
-
+        print("Database Connection Failed:", repr(e), flush=True)
     return None
