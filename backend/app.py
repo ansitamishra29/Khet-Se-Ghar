@@ -4210,11 +4210,12 @@ if __name__ == "__main__":
     HOST = "0.0.0.0"
     PORT = int(os.environ.get("PORT", 10000))
 
+    print(f"Starting server on {HOST}:{PORT}", flush=True)
+
     server = HTTPServer(
         (HOST, PORT),
         KhetSeGharHandler
     )
-
     print(f"Khet Se Ghar server is running on port {PORT}!")
 
     try:
