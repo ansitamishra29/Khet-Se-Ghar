@@ -2,10 +2,12 @@ from http.server import HTTPServer, SimpleHTTPRequestHandler
 from urllib.parse import parse_qs
 from http.cookies import SimpleCookie
 from decimal import Decimal, InvalidOperation
+from datetime import date
 import os
 import json
 import hashlib
 import secrets
+
 
 from db_connection import get_db_connection
 
@@ -426,7 +428,7 @@ class KhetSeGharHandler(SimpleHTTPRequestHandler):
                     cursor.execute(
                         """
                         SELECT product_name, price_per_kg,
-                            available_quantity, product_status
+                            available_quantity, product_status,farmer_user_id
                         FROM products
                         WHERE product_id = %s
                         FOR UPDATE
@@ -446,6 +448,7 @@ class KhetSeGharHandler(SimpleHTTPRequestHandler):
                     product_name = product[0]
                     price = Decimal(str(product[1]))
                     available_quantity = Decimal(str(product[2]))
+                    farmer_user_id = product[4]
 
                     if quantity > available_quantity:
                         connection.rollback()
@@ -462,9 +465,54 @@ class KhetSeGharHandler(SimpleHTTPRequestHandler):
                         "product_id": product_id,
                         "quantity": quantity,
                         "price": price,
-                        "subtotal": subtotal
+                        "subtotal": subtotal,
+                        "farmer_user_id": farmer_user_id
                     })
 
+                # Default values for existing business orders
+                product_total = grand_total
+                delivery_fee = Decimal("0.00")
+                platform_fee = Decimal("0.00")
+                handling_fee = Decimal("0.00")
+                platform_commission = Decimal("0.00")
+                partner_commission = Decimal("0.00")
+                farmer_earnings = Decimal("0.00")
+                delivery_partner_earning = Decimal("0.00")
+                customer_total = grand_total
+
+                # Customer home delivery revenue
+                if session["role"] == "customer":
+
+                    platform_commission = (
+                        product_total * Decimal("0.07")
+                    ).quantize(Decimal("0.01"))
+
+                    partner_commission = (
+                        product_total * Decimal("0.03")
+                    ).quantize(Decimal("0.01"))
+
+                    farmer_earnings = (
+                        product_total - platform_commission - partner_commission
+                    ).quantize(Decimal("0.01"))
+
+                    delivery_fee = (
+                        Decimal("20.00")
+                        if product_total < Decimal("149.00")
+                        else Decimal("0.00")
+                    )
+
+                    platform_fee = Decimal("5.00")
+                    handling_fee = Decimal("5.00")
+                    delivery_partner_earning = Decimal("20.00")
+
+                
+                # Calculate final amount for customer orders
+                if session["role"] == "customer":
+                    customer_total = (
+                        product_total + delivery_fee + platform_fee + handling_fee
+                    ).quantize(Decimal("0.01"))
+
+                # Insert order for both customers and businesses
                 cursor.execute(
                     """
                     INSERT INTO orders
@@ -474,20 +522,87 @@ class KhetSeGharHandler(SimpleHTTPRequestHandler):
                         delivery_address,
                         delivery_area,
                         total_amount,
+                        product_total,
+                        delivery_fee,
+                        platform_fee,
+                        handling_fee,
+                        platform_commission,
+                        partner_commission,
+                        farmer_earnings,
+                        delivery_partner_earning,
                         order_status
                     )
-                    VALUES (%s, %s, %s, %s, %s, 'pending')
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'pending')
                     """,
                     (
                         session["user_id"],
                         partner_user_id,
                         address,
                         delivery_area,
-                        grand_total
+                        customer_total,
+                        product_total,
+                        delivery_fee,
+                        platform_fee,
+                        handling_fee,
+                        platform_commission,
+                        partner_commission,
+                        farmer_earnings,
+                        delivery_partner_earning
                     )
                 )
 
                 order_id = cursor.lastrowid
+
+                if session["role"] == "customer":
+
+                    farmer_totals = {}
+
+                    for item in order_products:
+                        farmer_id = item["farmer_user_id"]
+
+                        if farmer_id not in farmer_totals:
+                            farmer_totals[farmer_id] = Decimal("0.00")
+
+                        farmer_totals[farmer_id] += item["subtotal"]
+
+                    for farmer_id, farmer_product_total in farmer_totals.items():
+
+                        farmer_platform_commission = (
+                            farmer_product_total * Decimal("0.07")
+                        ).quantize(Decimal("0.01"))
+
+                        farmer_partner_commission = (
+                            farmer_product_total * Decimal("0.03")
+                        ).quantize(Decimal("0.01"))
+
+                        individual_farmer_earnings = (
+                            farmer_product_total
+                            - farmer_platform_commission
+                            - farmer_partner_commission
+                        ).quantize(Decimal("0.01"))
+
+                        cursor.execute(
+                            """
+                            INSERT INTO order_farmer_earnings
+                            (
+                                order_id,
+                                farmer_user_id,
+                                product_total,
+                                platform_commission,
+                                partner_commission,
+                                farmer_earnings
+                            )
+                            VALUES (%s, %s, %s, %s, %s, %s)
+                            """,
+                            (
+                                order_id,
+                                farmer_id,
+                                farmer_product_total,
+                                farmer_platform_commission,
+                                farmer_partner_commission,
+                                individual_farmer_earnings
+                            )
+                        )
 
                 for item in order_products:
                     cursor.execute(
@@ -528,7 +643,7 @@ class KhetSeGharHandler(SimpleHTTPRequestHandler):
                     (order_id, payment_method, payment_amount, payment_status)
                     VALUES (%s, %s, %s, 'pending')
                     """,
-                    (order_id, payment_method, grand_total)
+                    (order_id, payment_method,customer_total)
                 )
 
                 connection.commit()
@@ -536,7 +651,7 @@ class KhetSeGharHandler(SimpleHTTPRequestHandler):
                 self.send_json(201, {
                     "message": "Your order has been placed successfully!",
                     "order_id": order_id,
-                    "total_amount": float(grand_total)
+                    "total_amount": float(customer_total)
                 })
 
             except Exception as error:
@@ -584,24 +699,24 @@ class KhetSeGharHandler(SimpleHTTPRequestHandler):
                 cursor = connection.cursor(dictionary=True)
 
                 cursor.execute(
-                    """
-                    SELECT
-                        p.product_id,
-                        p.product_name,
-                        p.category,
-                        p.description,
-                        p.price_per_kg,
-                        p.available_quantity,
-                        p.unit,
-                        u.full_name AS farmer_name
-                    FROM products p
-                    LEFT JOIN users u
-                        ON p.farmer_user_id = u.user_id
-                    WHERE p.product_status = 'available'
-                    AND p.available_quantity > 0
-                    ORDER BY p.product_name ASC
-                    """
-                )
+                        """
+                        SELECT
+                            p.product_id,
+                            p.product_name,
+                            p.category,
+                            p.description,
+                            p.price_per_kg,
+                            p.available_quantity,
+                            p.unit,
+                            u.full_name AS farmer_name
+                        FROM products p
+                        LEFT JOIN users u
+                            ON p.farmer_user_id = u.user_id
+                        WHERE p.product_status = 'available'
+                        AND p.available_quantity > 0
+                        ORDER BY p.product_name ASC
+                        """
+                    )
 
                 products = cursor.fetchall()
 
@@ -2786,6 +2901,202 @@ class KhetSeGharHandler(SimpleHTTPRequestHandler):
                     connection.close()
 
         # =====================================
+        # FARMER - ANNUAL SUBSCRIPTION
+        # =====================================
+        def handle_farmer_subscription(self):
+
+            session = get_current_session(self)
+
+            if session is None or session["role"] != "farmer":
+                self.send_json(401, {
+                    "message": "Please log in as a farmer."
+                })
+                return
+
+            connection = None
+            cursor = None
+
+            try:
+                connection = get_db_connection()
+
+                if connection is None:
+                    self.send_json(500, {
+                        "message": "Database connection failed."
+                    })
+                    return
+
+                cursor = connection.cursor(dictionary=True)
+
+                cursor.execute(
+                    """
+                    SELECT subscription_id, subscription_status,
+                           expiry_date
+                    FROM farmer_subscriptions
+                    WHERE farmer_user_id = %s
+                    AND subscription_status = 'active'
+                    AND expiry_date >= CURDATE()
+                    """,
+                    (session["user_id"],)
+                )
+
+                active_subscription = cursor.fetchone()
+
+                if active_subscription:
+                    self.send_json(409, {
+                        "message": "You already have an active subscription.",
+                        "expiry_date": str(
+                            active_subscription["expiry_date"]
+                        )
+                    })
+                    return
+
+                cursor.execute(
+                    """
+                    INSERT INTO farmer_subscriptions
+                    (
+                        farmer_user_id,
+                        subscription_amount,
+                        start_date,
+                        expiry_date,
+                        payment_status,
+                        subscription_status
+                    )
+                    VALUES (
+                        %s,
+                        500.00,
+                        CURDATE(),
+                        DATE_ADD(CURDATE(), INTERVAL 1 YEAR),
+                        'paid',
+                        'active'
+                    )
+                    """,
+                    (session["user_id"],)
+                )
+
+                connection.commit()
+
+                self.send_json(200, {
+                    "message": "Demo subscription activated successfully!",
+                    "subscription_amount": 500,
+                    "subscription_status": "active",
+                    "payment_status": "paid"
+                })
+
+            except Exception as error:
+                if connection and connection.is_connected():
+                    connection.rollback()
+
+                print("Farmer Subscription Error:", error)
+
+                self.send_json(500, {
+                    "message": "Unable to activate subscription."
+                })
+
+            finally:
+                if cursor:
+                    cursor.close()
+
+                if connection and connection.is_connected():
+                    connection.close()
+
+                # =====================================
+        # GET FARMER SUBSCRIPTION STATUS
+        # =====================================
+        def handle_farmer_subscription_status(self):
+
+            session = get_current_session(self)
+
+            if session is None or session["role"] != "farmer":
+                self.send_json(401, {
+                    "message": "Please log in as a farmer."
+                })
+                return
+
+            connection = None
+            cursor = None
+
+            try:
+                connection = get_db_connection()
+
+                if connection is None:
+                    self.send_json(500, {
+                        "message": "Database connection failed."
+                    })
+                    return
+
+                cursor = connection.cursor(dictionary=True)
+
+                cursor.execute(
+                    """
+                    SELECT subscription_id,
+                           subscription_amount,
+                           start_date,
+                           expiry_date,
+                           payment_status,
+                           subscription_status
+                    FROM farmer_subscriptions
+                    WHERE farmer_user_id = %s
+                    ORDER BY subscription_id DESC
+                    LIMIT 1
+                    """,
+                    (session["user_id"],)
+                )
+
+                subscription = cursor.fetchone()
+
+                if subscription is None:
+                    self.send_json(200, {
+                        "has_subscription": False,
+                        "subscription_status": "inactive",
+                        "message": "No subscription found."
+                    })
+                    return
+
+                if (
+                    subscription["subscription_status"] == "active"
+                    and subscription["expiry_date"] < date.today()
+                ):
+                    cursor.execute(
+                        """
+                        UPDATE farmer_subscriptions
+                        SET subscription_status = 'expired'
+                        WHERE subscription_id = %s
+                        """,
+                        (subscription["subscription_id"],)
+                    )
+
+                    connection.commit()
+                    subscription["subscription_status"] = "expired"
+
+                self.send_json(200, {
+                    "has_subscription": True,
+                    "subscription": {
+                        "subscription_id": subscription["subscription_id"],
+                        "subscription_amount": float(
+                            subscription["subscription_amount"]
+                        ),
+                        "start_date": str(subscription["start_date"]),
+                        "expiry_date": str(subscription["expiry_date"]),
+                        "payment_status": subscription["payment_status"],
+                        "subscription_status": subscription["subscription_status"]
+                    }
+                })
+
+            except Exception as error:
+                print("Farmer Subscription Status Error:", error)
+
+                self.send_json(500, {
+                    "message": "Unable to retrieve subscription status."
+                })
+
+            finally:
+                if cursor:
+                    cursor.close()
+
+                if connection and connection.is_connected():
+                    connection.close()
+
+        # =====================================
         # GET DELIVERY BOY PROFILE
         # =====================================
         def handle_delivery_profile(self):
@@ -3304,10 +3615,7 @@ class KhetSeGharHandler(SimpleHTTPRequestHandler):
                 if connection and connection.is_connected():
                     connection.close()
 
-        # =====================================
-        # DISPLAY WEBSITE PAGES AND PROTECT DASHBOARDS
-        # =====================================
-        
+    
 
         # =====================================
         # DISPLAY WEBSITE PAGES AND PROTECT DASHBOARDS
@@ -3379,6 +3687,10 @@ class KhetSeGharHandler(SimpleHTTPRequestHandler):
             # FARMER APIs
             if requested_page == "/farmer-dashboard":
                 self.handle_farmer_dashboard()
+                return
+
+            if requested_page == "/farmer-subscription":
+                self.handle_farmer_subscription_status()
                 return
 
             if requested_page == "/farmer-production-requests":
@@ -3477,9 +3789,7 @@ class KhetSeGharHandler(SimpleHTTPRequestHandler):
 
             super().do_GET()
 
-        # =====================================
-        # HANDLE POST REQUESTS
-        # =====================================
+
 
         # =====================================
         # HANDLE POST REQUESTS
@@ -3523,6 +3833,11 @@ class KhetSeGharHandler(SimpleHTTPRequestHandler):
 
             if self.path == "/update-delivery-availability":
                 self.handle_update_delivery_availability()
+                return
+
+            # FARMER - ANNUAL SUBSCRIPTION
+            if self.path == "/subscribe-farmer":
+                self.handle_farmer_subscription()
                 return
 
             # FARMER - SUBMIT BULK CONTRIBUTION
@@ -3885,19 +4200,22 @@ class KhetSeGharHandler(SimpleHTTPRequestHandler):
                     connection.close()
 
 
+
 # =========================================
 # START PYTHON SERVER
 # =========================================
 
 if __name__ == "__main__":
 
+    HOST = "0.0.0.0"
+    PORT = int(os.environ.get("PORT", 10000))
+
     server = HTTPServer(
-        ("localhost", 8000),
+        (HOST, PORT),
         KhetSeGharHandler
     )
 
-    print("Khet Se Ghar server is running!")
-    print("Open http://localhost:8000 in your browser")
+    print(f"Khet Se Ghar server is running on port {PORT}!")
 
     try:
         server.serve_forever()
