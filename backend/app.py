@@ -7,6 +7,7 @@ import os
 import json
 import hashlib
 import secrets
+import traceback
 
 
 from db_connection import get_db_connection
@@ -658,10 +659,11 @@ class KhetSeGharHandler(SimpleHTTPRequestHandler):
                 if connection and connection.is_connected():
                     connection.rollback()
 
-                print("Order Error:", error)
+                print("Backend Error:", repr(error), flush=True)
+                traceback.print_exc()
 
                 self.send_json(500, {
-                    "message": "Unable to place your order. Please try again."
+                    "message": "Something went wrong. Please try again."
                 })
 
             finally:
