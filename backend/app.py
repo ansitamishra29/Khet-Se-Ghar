@@ -4185,6 +4185,8 @@ class KhetSeGharHandler(SimpleHTTPRequestHandler):
                     connection.rollback()
 
                 print("Backend Error:", error)
+                print("Backend Error:", repr(error), flush=True)
+                traceback.print_exc()
 
                 self.send_json(500, {
                     "message": "Something went wrong. Please try again."
